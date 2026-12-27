@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>3D 贪吃蛇</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #0b1020; font-family: "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }
+  #game { position: fixed; inset: 0; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 16px; left: 16px; z-index: 10; color: #cfe3ff; user-select: none; pointer-events: none; }
+  #hud .score { font-size: 28px; font-weight: 700; text-shadow: 0 2px 8px rgba(0,0,0,.6); }
+  #hud .best { font-size: 14px; opacity: .75; margin-top: 2px; }
+  #overlay { position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center; background: rgba(5,8,20,.55); backdrop-filter: blur(4px); }
+  #overlay.hidden { display: none; }
+  .card { background: rgba(16,24,48,.92); border: 1px solid rgba(120,160,255,.25); border-radius: 16px; padding: 32px 40px; text-align: center; color: #e8f0ff; box-shadow: 0 20px 60px rgba(0,0,0,.5); max-width: 90vw; }
+  .card h1 { font-size: 30px; margin-bottom: 10px; letter-spacing: 2px; }
+  .card p { font-size: 15px; opacity: .8; line-height: 1.7; margin-bottom: 18px; }
+  .card .big { font-size: 22px; font-weight: 700; color: #7dff9b; }
+  .card button { font-size: 16px; padding: 10px 28px; border: none; border-radius: 10px; cursor: pointer; background: linear-gradient(135deg,#37d67a,#2bb8a3); color: #04121c; font-weight: 700; transition: transform .1s ease; }
+  .card button:hover { transform: scale(1.05); }
+  #dpad { position: fixed; bottom: 24px; left: 50%; transform: translateX(-50%); z-index: 15; display: none; grid-template-columns: repeat(3, 64px); grid-template-rows: repeat(2, 64px); gap: 8px; }
+  #dpad button { border: none; border-radius: 12px; background: rgba(120,160,255,.18); color: #cfe3ff; font-size: 24px; cursor: pointer; -webkit-tap-highlight-color: transparent; }
+  #dpad button:active { background: rgba(120,160,255,.4); }
+  #dpad .up { grid-column: 2; grid-row: 1; }
+  #dpad .left { grid-column: 1; grid-row: 2; }
+  #dpad .down { grid-column: 2; grid-row: 2; }
+  #dpad .right { grid-column: 3; grid-row: 2; }
+  @media (pointer: coarse) { #dpad { display: grid; } }
+</style>
+</head>
+<body>
+<div id="game"></div>
+<div id="hud"><div class="score">得分 <span id="score">0</span></div><div class="best">最高 <span id="best">0</span></div></div>
+<div id="overlay">
+  <div class="card">
+    <h1 id="ovTitle">3D 贪吃蛇</h1>
+    <p id="ovText">方向键 / WASD 控制方向，空格暂停<br>吃到食物变长，撞墙或咬到自己就结束</p>
+    <p class="big" id="ovScore" style="display:none"></p>
+    <button id="ovBtn">开始游戏</button>
+  </div>
+</div>
+<div id="dpad">
+  <button class="up" data-dir="up">▲</button>
+  <button class="left" data-dir="left">◀</button>
+  <button class="down" data-dir="down">▼</button>
+  <button class="right" data-dir="right">▶</button>
+</div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ===== 常量与状态 =====
+const N = 17;                 // 棋盘格数
+const HALF = (N - 1) / 2;
+let scene, camera, renderer, foodMesh, dirLight;
+let snake = [];               // 逻辑位置，head 在前
+let meshes = [];              // 对应的 3D 方块
+let targets = [];             // 每段的平滑目标位置
+let dir = { x: 1, z: 0 };
+let dirQueue = [];
+let food = { x: 5, z: 5 };
+let score = 0;
+let best = +(localStorage.getItem('snake3d_best') || 0);
+let tickMs = 200;
+let nextTick = 0;
+let state = 'ready';          // ready | playing | paused | over
+let lookTarget;
+
+const $ = id => document.getElementById(id);
+const wp = (x, z) => new THREE.Vector3(x - HALF, 0.5, z - HALF);
+
+// ===== 场景初始化 =====
+function init() {
+  scene = new THREE.Scene();
+  scene.background = new THREE.Color(0x0b1020);
+  scene.fog = new THREE.Fog(0x0b1020, 26, 46);
+
+  camera = new THREE.PerspectiveCamera(50, innerWidth / innerHeight, 0.1, 100);
+  camera.position.set(0, 15, 13);
+  camera.lookAt(0, 0, 0);
+  lookTarget = new THREE.Vector3();
+
+  renderer = new THREE.WebGLRenderer({ antialias: true });
+  renderer.setSize(innerWidth, innerHeight);
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  $('game').appendChild(renderer.domElement);
+
+  scene.add(new THREE.AmbientLight(0x8899bb, 0.5));
+  dirLight = new THREE.DirectionalLight(0xffffff, 0.9);
+  dirLight.position.set(8, 14, 6);
+  dirLight.castShadow = true;
+  dirLight.shadow.camera.left = -14;
+  dirLight.shadow.camera.right = 14;
+  dirLight.shadow.camera.top = 14;
+  dirLight.shadow.camera.bottom = -14;
+  scene.add(dirLight);
+
+  // 地板
+  const floor = new THREE.Mesh(
+    new THREE.PlaneGeometry(N, N),
+    new THREE.MeshStandardMaterial({ color: 0x101830, roughness: 0.9 })
+  );
+  floor.rotation.x = -Math.PI / 2;
+  floor.receiveShadow = true;
+  scene.add(floor);
+
+  // 网格线
+  const grid = new THREE.GridHelper(N, N, 0x2a3a66, 0x1c2a4a);
+  grid.position.y = 0.01;
+  scene.add(grid);
+
+  // 围墙
+  const wallMat = new THREE.MeshStandardMaterial({ color: 0x24365e, roughness: 0.7 });
+  const t = 0.6, h = 0.8, L = N + t * 2, E = N / 2 + t / 2;
+  [[0, -E, L, t], [0, E, L, t], [-E, 0, t, N], [E, 0, t, N]].forEach(([x, z, w, d]) => {
+    const wall = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), wallMat);
+    wall.position.set(x, h / 2, z);
+    wall.castShadow = wall.receiveShadow = true;
+    scene.add(wall);
+  });
+
+  // 食物
+  foodMesh = new THREE.Mesh(
+    new THREE.IcosahedronGeometry(0.42, 1),
+    new THREE.MeshStandardMaterial({ color: 0xff8c2b, emissive: 0xff5a00, emissiveIntensity: 0.55, roughness: 0.4 })
+  );
+  foodMesh.castShadow = true;
+  scene.add(foodMesh);
+
+  reset();
+  addEventListener('resize', () => {
+    camera.aspect = innerWidth / innerHeight;
+    camera.updateProjectionMatrix();
+    renderer.setSize(innerWidth, innerHeight);
+  });
+  requestAnimationFrame(animate);
+}
+// ===== 游戏逻辑 =====
+function reset() {
+  snake = [{ x: 8, z: 8 }, { x: 7, z: 8 }, { x: 6, z: 8 }];
+  dir = { x: 1, z: 0 };
+  dirQueue = [];
+  score = 0;
+  tickMs = 200;
+  state = 'ready';
+  meshes.forEach(m => scene.remove(m));
+  meshes = [];
+  targets = [];
+  snake.forEach((s, i) => addSegment(i));
+  spawnFood();
+  updateHud();
+}
+
+function addSegment(i) {
+  const m = new THREE.Mesh(
+    new THREE.BoxGeometry(0.9, 0.9, 0.9),
+    new THREE.MeshStandardMaterial({ roughness: 0.5 })
+  );
+  m.castShadow = m.receiveShadow = true;
+  const p = wp(snake[i].x, snake[i].z);
+  m.position.copy(p);
+  scene.add(m);
+  meshes.push(m);
+  targets.push(p.clone());
+  paint(i);
+}
+
+function paint(i) {
+  const t = i / Math.max(snake.length - 1, 1);
+  const mat = meshes[i].material;
+  if (i === 0) mat.color.setHSL(0.36, 0.9, 0.62);
+  else mat.color.setHSL(0.38 - t * 0.06, 0.75, 0.5 - t * 0.18);
+}
+
+function repaintAll() { for (let i = 0; i < meshes.length; i++) paint(i); }
+
+function spawnFood() {
+  const taken = new Set(snake.map(s => s.x + ',' + s.z));
+  let x, z;
+  do {
+    x = Math.floor(Math.random() * N);
+    z = Math.floor(Math.random() * N);
+  } while (taken.has(x + ',' + z));
+  food = { x, z };
+  foodMesh.position.copy(wp(x, z));
+}
+
+function setDir(d) {
+  const last = dirQueue.length ? dirQueue[dirQueue.length - 1] : dir;
+  if (d.x === -last.x && d.z === -last.z) return;  // 禁止掉头
+  if (d.x === last.x && d.z === last.z) return;    // 重复方向
+  if (dirQueue.length < 3) dirQueue.push(d);
+}
+
+function step() {
+  if (dirQueue.length) dir = dirQueue.shift();
+  const head = snake[0];
+  const nx = head.x + dir.x, nz = head.z + dir.z;
+
+  // 撞墙
+  if (nx < 0 || nx >= N || nz < 0 || nz >= N) return gameOver();
+
+  const eat = nx === food.x && nz === food.z;
+
+  // 咬到自己（不进食时蛇尾会移开，允许进入原蛇尾位置）
+  const limit = snake.length - (eat ? 0 : 1);
+  for (let i = 0; i < limit; i++) {
+    if (snake[i].x === nx && snake[i].z === nz) return gameOver();
+  }
+
+  snake.unshift({ x: nx, z: nz });
+  if (!eat) snake.pop();
+  else {
+    score++;
+    tickMs = Math.max(80, 200 - score * 4);
+    addSegment(snake.length - 1);
+    repaintAll();
+    spawnFood();
+    updateHud();
+    if (snake.length === N * N) return gameOver(true);
+  }
+
+  // 更新每段目标位置
+  for (let i = 0; i < snake.length; i++) targets[i].copy(wp(snake[i].x, snake[i].z));
+}
+
+function gameOver(win) {
+  state = 'over';
+  if (score > best) { best = score; localStorage.setItem('snake3d_best', best); }
+  updateHud();
+  if (win) meshes.forEach(m => m.material.color.setHSL(0.14, 0.9, 0.6));
+  else meshes[0].material.color.set(0xff4455);
+  $('ovTitle').textContent = win ? '🎉 你赢了！' : '游戏结束';
+  $('ovText').innerHTML = win ? '你填满了整个棋盘！' : '撞墙或咬到自己了';
+  $('ovScore').style.display = 'block';
+  $('ovScore').textContent = '得分 ' + score + '　最高 ' + best;
+  $('ovBtn').textContent = '重新开始';
+  $('overlay').classList.remove('hidden');
+}
+
+function updateHud() {
+  $('score').textContent = score;
+  $('best').textContent = best;
+}
+// ===== 渲染循环 =====
+let lastFrame = 0;
+function animate(t) {
+  requestAnimationFrame(animate);
+  const dt = Math.min((t - lastFrame) / 1000, 0.1);
+  lastFrame = t;
+
+  if (state === 'playing') {
+    if (t >= nextTick) {
+      step();
+      nextTick = t + tickMs;
+    }
+  }
+
+  // 平滑插值移动
+  const k = 1 - Math.pow(0.0001, dt);
+  for (let i = 0; i < meshes.length; i++) meshes[i].position.lerp(targets[i], k);
+
+  // 食物动画
+  foodMesh.rotation.y += dt * 2;
+  foodMesh.rotation.x += dt * 1.3;
+  const s = 1 + Math.sin(t * 0.005) * 0.12;
+  foodMesh.scale.set(s, s, s);
+  foodMesh.position.y = 0.55 + Math.sin(t * 0.003) * 0.12;
+
+  // 相机轻微跟随蛇头
+  if (snake.length) {
+    const h = wp(snake[0].x, snake[0].z);
+    lookTarget.lerp(new THREE.Vector3(h.x * 0.3, 0, h.z * 0.3), 0.04);
+  }
+  camera.lookAt(lookTarget);
+
+  renderer.render(scene, camera);
+}
+
+// ===== 输入 =====
+const DIRS = {
+  up: { x: 0, z: -1 }, down: { x: 0, z: 1 },
+  left: { x: -1, z: 0 }, right: { x: 1, z: 0 }
+};
+const KEYMAP = {
+  ArrowUp: 'up', KeyW: 'up', ArrowDown: 'down', KeyS: 'down',
+  ArrowLeft: 'left', KeyA: 'left', ArrowRight: 'right', KeyD: 'right'
+};
+
+function handleDir(name) {
+  if (state === 'ready') startGame();
+  if (state !== 'playing') return;
+  setDir(DIRS[name]);
+}
+
+addEventListener('keydown', e => {
+  if (KEYMAP[e.code]) {
+    e.preventDefault();
+    handleDir(KEYMAP[e.code]);
+  } else if (e.code === 'Space') {
+    e.preventDefault();
+    if (state === 'playing') pauseGame();
+    else if (state === 'paused') resumeGame();
+  } else if ((e.code === 'Enter' || e.code === 'KeyR') && state === 'over') {
+    restart();
+  }
+});
+
+// 触屏滑动
+let touchStart = null;
+addEventListener('touchstart', e => { touchStart = e.touches[0]; }, { passive: true });
+addEventListener('touchend', e => {
+  if (!touchStart) return;
+  const dx = e.changedTouches[0].clientX - touchStart.clientX;
+  const dy = e.changedTouches[0].clientY - touchStart.clientY;
+  touchStart = null;
+  if (Math.abs(dx) < 24 && Math.abs(dy) < 24) return;
+  handleDir(Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 'right' : 'left') : (dy > 0 ? 'down' : 'up'));
+}, { passive: true });
+
+// 虚拟按键
+document.querySelectorAll('#dpad button').forEach(b => {
+  b.addEventListener('pointerdown', e => { e.preventDefault(); handleDir(b.dataset.dir); });
+});
+
+// ===== 状态切换 =====
+function startGame() {
+  $('overlay').classList.add('hidden');
+  state = 'playing';
+  nextTick = performance.now() + tickMs;
+}
+function pauseGame() {
+  state = 'paused';
+  $('ovTitle').textContent = '已暂停';
+  $('ovText').innerHTML = '按空格继续';
+  $('ovScore').style.display = 'none';
+  $('ovBtn').textContent = '继续';
+  $('overlay').classList.remove('hidden');
+}
+function resumeGame() {
+  $('overlay').classList.add('hidden');
+  state = 'playing';
+  nextTick = performance.now() + tickMs;
+}
+function restart() {
+  reset();
+  startGame();
+}
+$('ovBtn').addEventListener('click', () => {
+  if (state === 'paused') resumeGame();
+  else if (state === 'over') restart();
+  else startGame();
+});
+
+init();
+</script>
+</body>
+</html>
